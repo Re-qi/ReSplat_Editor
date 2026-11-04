@@ -33,6 +33,38 @@ if (!existsSync(indexPath)) {
 
 let code = readFileSync(indexPath, 'utf8');
 
+// Accept one PLY row-independent trailing line ending. Some otherwise valid
+// binary PLY writers append a final LF/CR byte after the binary vertex data;
+// splat-transform's strict size check used to reject those files even though
+// every declared record was present. Verify the extra byte before allowing it.
+const plyIntegrityGuard = `        if (source.size !== expected) {
+            throw new Error(\`readPly: file size \${source.size} does not match header-implied size \${expected} (truncated or corrupt PLY)\`);
+        }`;
+const plyIntegrityGuardPatched = `        if (source.size !== expected) {
+            const trailingByte = new Uint8Array(1);
+            const hasTrailingLineEnding = source.size === expected + 1 &&
+                await readExact(source.read(expected, source.size), trailingByte, 0, 1) === 1 &&
+                (trailingByte[0] === 0x0a || trailingByte[0] === 0x0d);
+            if (!hasTrailingLineEnding) {
+                throw new Error(\`readPly: file size \${source.size} does not match header-implied size \${expected} (truncated or corrupt PLY)\`);
+            }
+        }`;
+const plyReaderPaths = [
+    indexPath,
+    join(root, 'node_modules', '@playcanvas', 'splat-transform', 'dist', 'index.cjs'),
+    join(root, 'node_modules', '@playcanvas', 'splat-transform', 'dist', 'cli.mjs')
+];
+for (const path of plyReaderPaths) {
+    if (!existsSync(path)) continue;
+    let readerCode = path === indexPath ? code : readFileSync(path, 'utf8');
+    if (readerCode.includes(plyIntegrityGuard)) {
+        readerCode = readerCode.replace(plyIntegrityGuard, plyIntegrityGuardPatched);
+        writeFileSync(path, readerCode);
+        console.log(`[patch-splat-transform] allow verified trailing PLY line ending in ${path.split(/[\\/]/).pop()}`);
+    }
+    if (path === indexPath) code = readerCode;
+}
+
 // Eval workers inherit the nearest package `type`; in this ESM package that
 // means CommonJS `require(...)` is unavailable.  Keep the worker source ESM
 // and pin eval workers to module mode.  Keep this repair separate from the
