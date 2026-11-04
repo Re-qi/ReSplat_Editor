@@ -456,7 +456,22 @@ const readSogMeta = async (fileSystem: ReadFileSystem, filename: string): Promis
  * Read a PLY file header to get the vertex count without loading the entire file.
  * Returns null if the file can't be read or isn't a valid PLY file.
  */
-const readPlyMeta = async (fileSystem: ReadFileSystem, filename: string): Promise<{ count: number; estMemMB: number } | null> => {
+type PlySH4Info = {
+    header: Uint8Array;
+    sourceHeaderBytes: number;
+    sourceRowBytes: number;
+    targetRowBytes: number;
+    prefixBytes: number;
+    suffixOffset: number;
+    suffixBytes: number;
+};
+
+const plyTypeBytes: Record<string, number> = {
+    char: 1, uchar: 1, short: 2, ushort: 2,
+    int: 4, uint: 4, float: 4, double: 8
+};
+
+const readPlyMeta = async (fileSystem: ReadFileSystem, filename: string): Promise<{ count: number; estMemMB: number; sh4?: PlySH4Info } | null> => {
     let source;
     try {
         source = await fileSystem.createSource(filename);
@@ -495,7 +510,65 @@ const readPlyMeta = async (fileSystem: ReadFileSystem, filename: string): Promis
             const count = parseInt(match[1], 10);
             // Peak memory ≈ numProperties × count × 4 bytes × 2.5 (file copy + parsed + overhead)
             const estMemMB = Math.round(count * numProperties * BYTES_PER_PLY_PROPERTY * PEAK_MEMORY_FACTOR / (1024 * 1024));
-            return { count, estMemMB };
+
+            const headerBytes = endIdx + 'end_header'.length + (header[endIdx + 'end_header'.length] === '\r' ? 2 : 1);
+            const lines = header.substring(0, headerBytes).split(/\r?\n/);
+            const format = lines.find(line => line.startsWith('format '))?.split(/\s+/)[1];
+            let inVertex = false;
+            let vertexProperties: { line: string; name: string; bytes: number }[] = [];
+            let vertexCount = 0;
+            for (const line of lines) {
+                const words = line.trim().split(/\s+/);
+                if (words[0] === 'element') {
+                    inVertex = words[1] === 'vertex';
+                    if (inVertex) vertexCount = parseInt(words[2], 10);
+                } else if (words[0] === 'property' && inVertex && words.length === 3) {
+                    const size = plyTypeBytes[words[1]];
+                    if (size) vertexProperties.push({ line, name: words[2], bytes: size });
+                }
+            }
+            const restProperties = vertexProperties
+                .map(property => property.name.match(/^f_rest_(\d+)$/))
+                .filter((match): match is RegExpMatchArray => !!match)
+                .map(match => parseInt(match[1], 10));
+            const restCount = restProperties.length > 0 ? Math.max(...restProperties) + 1 : 0;
+            let sh4: PlySH4Info | undefined;
+
+            // PLY SH4 uses 72 rest coefficients. The renderer supports SH3's
+            // first 45; expose a virtual PLY with those 45 fields retained.
+            if (format === 'binary_little_endian' && restCount === 72 && vertexCount === count) {
+                const indices = vertexProperties.map((property, index) => ({ ...property, index }));
+                const sh4Indices = indices.filter(property => /^f_rest_\d+$/.test(property.name));
+                const dropped = sh4Indices.filter(property => parseInt(property.name.slice(7), 10) >= 45);
+                const keptPrefix = indices.filter(property => property.index < dropped[0]?.index);
+                const keptSuffix = indices.filter(property => property.index > dropped[dropped.length - 1]?.index);
+                const contiguous = sh4Indices.length === 72 && dropped.length === 27 &&
+                    sh4Indices.every((property, index) => property.name === `f_rest_${index}`) &&
+                    dropped.every((property, index) => parseInt(property.name.slice(7), 10) === index + 45) &&
+                    dropped.every((property, index) => property.index === dropped[0].index + index);
+                const vertexElementCount = lines.filter(line => line.startsWith('element ')).length;
+                const allFloat = vertexProperties.every(property => property.line.startsWith('property float '));
+                if (contiguous && allFloat && vertexElementCount === 1) {
+                    const sourceRowBytes = vertexProperties.reduce((sum, property) => sum + property.bytes, 0);
+                    const prefixBytes = keptPrefix.reduce((sum, property) => sum + property.bytes, 0);
+                    const droppedBytes = dropped.reduce((sum, property) => sum + property.bytes, 0);
+                    const suffixBytes = keptSuffix.reduce((sum, property) => sum + property.bytes, 0);
+                    const newHeader = lines
+                        .filter((line, index) => !(line.startsWith('property ') && dropped.some(property => property.line === line)))
+                        .join('\n') + '\n';
+                    sh4 = {
+                        header: new TextEncoder().encode(newHeader),
+                        sourceHeaderBytes: headerBytes,
+                        sourceRowBytes,
+                        targetRowBytes: sourceRowBytes - droppedBytes,
+                        prefixBytes,
+                        suffixOffset: prefixBytes + droppedBytes,
+                        suffixBytes
+                    };
+                }
+            }
+
+            return { count, estMemMB, sh4 };
         } finally {
             source.close();
         }

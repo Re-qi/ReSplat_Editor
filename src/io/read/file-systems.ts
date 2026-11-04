@@ -5,10 +5,121 @@
 import {
     BufferedReadStream,
     ReadFileSystem,
-    ReadSource,
     ReadStream,
+    ReadSource,
     UrlReadFileSystem
 } from '@playcanvas/splat-transform';
+
+type SH4PlyInfo = {
+    header: Uint8Array;
+    sourceHeaderBytes: number;
+    sourceRowBytes: number;
+    targetRowBytes: number;
+    prefixBytes: number;
+    suffixOffset: number;
+    suffixBytes: number;
+};
+
+class SH3PlyReadStream extends ReadStream {
+    private position: number;
+    private readonly end: number;
+
+    constructor(
+        private source: ReadSource,
+        private info: SH4PlyInfo,
+        start: number,
+        end: number
+    ) {
+        super(end - start);
+        this.position = start;
+        this.end = end;
+    }
+
+    async pull(target: Uint8Array): Promise<number> {
+        if (target.length === 0 || this.position >= this.end) return 0;
+        let written = 0;
+
+        if (this.position < this.info.header.length) {
+            const count = Math.min(target.length, this.info.header.length - this.position, this.end - this.position);
+            target.set(this.info.header.subarray(this.position, this.position + count), 0);
+            this.position += count;
+            written += count;
+        }
+
+        while (written < target.length && this.position < this.end) {
+            const payloadPosition = this.position - this.info.header.length;
+            const rowIndex = Math.floor(payloadPosition / this.info.targetRowBytes);
+            const rowOffset = payloadPosition % this.info.targetRowBytes;
+            const bytesNeeded = Math.min(target.length - written, this.end - this.position);
+            const rowsNeeded = Math.ceil((rowOffset + bytesNeeded) / this.info.targetRowBytes);
+            const sourceStart = this.info.sourceHeaderBytes + rowIndex * this.info.sourceRowBytes;
+            const sourceEnd = sourceStart + rowsNeeded * this.info.sourceRowBytes;
+            const raw = await this.source.read(sourceStart, sourceEnd).readAll();
+            const rowsAvailable = Math.floor(raw.length / this.info.sourceRowBytes);
+            if (rowsAvailable === 0) break;
+
+            let sourceRow = 0;
+            let sourceOffset = rowOffset;
+            while (sourceRow < rowsAvailable && written < target.length && this.position < this.end) {
+                const rowStart = sourceRow * this.info.sourceRowBytes;
+                const copySegment = (projectedStart: number, sourceStart: number, segmentBytes: number) => {
+                    if (sourceOffset >= projectedStart + segmentBytes || written >= target.length || this.position >= this.end) return;
+                    const offset = Math.max(0, sourceOffset - projectedStart);
+                    const count = Math.min(segmentBytes - offset, target.length - written, this.end - this.position);
+                    target.set(raw.subarray(rowStart + sourceStart + offset, rowStart + sourceStart + offset + count), written);
+                    written += count;
+                    this.position += count;
+                    sourceOffset += count;
+                };
+
+                copySegment(0, 0, this.info.prefixBytes);
+                copySegment(this.info.prefixBytes, this.info.suffixOffset, this.info.suffixBytes);
+                sourceRow++;
+                sourceOffset = 0;
+            }
+        }
+
+        this.bytesRead += written;
+        return written;
+    }
+
+    close(): void {
+        // The parent transformed source owns the underlying file source.
+    }
+}
+
+class SH3PlyReadSource implements ReadSource {
+    readonly size: number;
+    readonly seekable = true;
+
+    constructor(private source: ReadSource, private info: SH4PlyInfo) {
+        this.size = info.header.length + Math.floor((source.size! - info.sourceHeaderBytes) / info.sourceRowBytes) * info.targetRowBytes;
+    }
+
+    read(start = 0, end = this.size): ReadStream {
+        const clampedStart = Math.max(0, Math.min(start, this.size));
+        const clampedEnd = Math.max(clampedStart, Math.min(end, this.size));
+        return new SH3PlyReadStream(this.source, this.info, clampedStart, clampedEnd);
+    }
+
+    close(): void {
+        this.source.close();
+    }
+}
+
+/** Read-only PLY view that removes SH4's 27 coefficients above the SH3 renderer limit. */
+class SH3PlyReadFileSystem implements ReadFileSystem {
+    constructor(private fileSystem: ReadFileSystem, private filename: string, private info: SH4PlyInfo) { }
+
+    async createSource(filename: string): Promise<ReadSource> {
+        const source = await this.fileSystem.createSource(filename);
+        if (filename.toLowerCase() !== this.filename.toLowerCase()) return source;
+        return new SH3PlyReadSource(source, this.info);
+    }
+}
+
+const createSH3PlyReadFileSystem = (fileSystem: ReadFileSystem, filename: string, info: SH4PlyInfo): ReadFileSystem =>
+    new SH3PlyReadFileSystem(fileSystem, filename, info);
 
 // Read blob in 4MB chunks to balance async overhead vs memory usage
 const BLOB_CHUNK_SIZE = 4 * 1024 * 1024;
@@ -427,5 +538,6 @@ export {
     DecompressingReadSource,
     ElectronLccReadFileSystem,
     MappedReadFileSystem,
+    createSH3PlyReadFileSystem,
     TeeReadStream
 };

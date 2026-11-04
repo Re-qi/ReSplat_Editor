@@ -9,6 +9,7 @@ export {
     DecompressingReadSource,
     ElectronLccReadFileSystem,
     MappedReadFileSystem,
+    createSH3PlyReadFileSystem,
     TeeReadStream,
     defaultLodIndex,
     dataTableToGSplatData,

@@ -1,4 +1,4 @@
-import { type FileSystem } from '@playcanvas/splat-transform';
+import { type FileSystem, type ReadFileSystem } from '@playcanvas/splat-transform';
 import { Asset, Color, GSplatResource, Mat4, path, Quat, Vec3 } from 'playcanvas';
 
 import { BackendClient } from './backend';
@@ -6,7 +6,7 @@ import { CreateDropHandler } from './drop-handler';
 import { ElementType } from './element';
 import { Events } from './events';
 import { downsampleDimensions, imagePixelsToGSplatData } from './image-import';
-import { BrowserFileSystem, ElectronFileSystem, ElectronLccReadFileSystem, loadGSplatData, MappedReadFileSystem, readSogMeta, readPlyMeta, validateGSplatData } from './io';
+import { BrowserFileSystem, createSH3PlyReadFileSystem, ElectronFileSystem, ElectronLccReadFileSystem, loadGSplatData, MappedReadFileSystem, readSogMeta, readPlyMeta, validateGSplatData } from './io';
 import { createDirectoryFileSystem, DirectoryFileSystem } from './io/write';
 import { Scene } from './scene';
 import { Splat } from './splat';
@@ -547,18 +547,19 @@ const initFileHandler = (scene: Scene, events: Events, dropTarget: HTMLElement) 
             // (ElectronLccReadFileSystem). This avoids shipping GB-scale
             // data.bin/shcoef.bin over IPC AND Chromium's proxy-sensitive
             // network stack — fetch to localhost can fail behind a system proxy.
-            let fileSystem: MappedReadFileSystem | ElectronLccReadFileSystem;
+            let localFileSystem: MappedReadFileSystem | ElectronLccReadFileSystem;
             const isElectron = !!(window as any).electronAPI?.isElectron;
             if (isContainer && mainFile.filePath && isElectron) {
                 const lastSep = Math.max(mainFile.filePath.lastIndexOf('/'), mainFile.filePath.lastIndexOf('\\'));
                 const dir = mainFile.filePath.substring(0, lastSep + 1).replace(/\\/g, '/');
-                fileSystem = new ElectronLccReadFileSystem(dir);
+                localFileSystem = new ElectronLccReadFileSystem(dir);
             } else {
-                fileSystem = new MappedReadFileSystem(baseUrl);
+                localFileSystem = new MappedReadFileSystem(baseUrl);
             }
             files.forEach((f) => {
-                if (f.contents) fileSystem.addFile(f.filename, f.contents);
+                if (f.contents) localFileSystem.addFile(f.filename, f.contents);
             });
+            let fileSystem: ReadFileSystem = localFileSystem;
 
             // For URL-only single file, use full URL as filename
             const filename = (files.length === 1 && !mainFile.contents && mainFile.url && !isContainer) ?
@@ -586,6 +587,15 @@ const initFileHandler = (scene: Scene, events: Events, dropTarget: HTMLElement) 
                 const tMeta = performance.now();
                 const meta = await readPlyMeta(fileSystem, filename);
                 console.log(`[import] readPlyMeta: ${((performance.now() - tMeta) / 1000).toFixed(1)}s, ${meta?.count?.toLocaleString() ?? '?'} verts, ~${meta?.estMemMB ?? '?'} MB`);
+                if (meta?.sh4) {
+                    const result = await events.invoke('showPopup', {
+                        type: 'info',
+                        header: 'SH4 文件降级提示',
+                        message: '渲染器仅支持SH3文件，SH4将降级为SH3'
+                    });
+                    if (result?.action !== 'ok') return null;
+                    fileSystem = createSH3PlyReadFileSystem(fileSystem, filename, meta.sh4);
+                }
                 if (meta && meta.estMemMB > PLY_MAX_MEMORY_MB) {
                     const tCheck = performance.now();
                     const backendAvailable = await BackendClient.isAvailable();
