@@ -33,19 +33,21 @@ if (!existsSync(indexPath)) {
 
 let code = readFileSync(indexPath, 'utf8');
 
-// Accept one PLY row-independent trailing line ending. Some otherwise valid
-// binary PLY writers append a final LF/CR byte after the binary vertex data;
-// splat-transform's strict size check used to reject those files even though
-// every declared record was present. Verify the extra byte before allowing it.
+// Account for the line ending after `end_header`. The PLY reader's marker scan
+// stops at the final `r` in that word, so LF/CRLF must be included in the data
+// offset and in the header-implied file size before binary records are read.
 const plyIntegrityGuard = `        if (source.size !== expected) {
             throw new Error(\`readPly: file size \${source.size} does not match header-implied size \${expected} (truncated or corrupt PLY)\`);
         }`;
 const plyIntegrityGuardPatched = `        if (source.size !== expected) {
-            const trailingByte = new Uint8Array(1);
-            const hasTrailingLineEnding = source.size === expected + 1 &&
-                await readExact(source.read(expected, source.size), trailingByte, 0, 1) === 1 &&
-                (trailingByte[0] === 0x0a || trailingByte[0] === 0x0d);
-            if (!hasTrailingLineEnding) {
+            const lineEnding = new Uint8Array(2);
+            const available = Math.min(2, source.size - headerBytes);
+            const bytesRead = await readExact(source.read(headerBytes, headerBytes + available), lineEnding, 0, available);
+            const lineEndingBytes = bytesRead === 1 && (lineEnding[0] === 0x0a || lineEnding[0] === 0x0d) ? 1 :
+                bytesRead === 2 && lineEnding[0] === 0x0d && lineEnding[1] === 0x0a ? 2 : 0;
+            if (lineEndingBytes > 0 && source.size === expected + lineEndingBytes) {
+                headerBytes += lineEndingBytes;
+            } else {
                 throw new Error(\`readPly: file size \${source.size} does not match header-implied size \${expected} (truncated or corrupt PLY)\`);
             }
         }`;
@@ -59,8 +61,14 @@ for (const path of plyReaderPaths) {
     let readerCode = path === indexPath ? code : readFileSync(path, 'utf8');
     if (readerCode.includes(plyIntegrityGuard)) {
         readerCode = readerCode.replace(plyIntegrityGuard, plyIntegrityGuardPatched);
+        readerCode = readerCode.replace('const { headerBytes } = header;', 'let headerBytes = header.headerBytes;');
         writeFileSync(path, readerCode);
-        console.log(`[patch-splat-transform] allow verified trailing PLY line ending in ${path.split(/[\\/]/).pop()}`);
+        console.log(`[patch-splat-transform] account for end_header line ending in ${path.split(/[\\/]/).pop()}`);
+    } else if (readerCode.includes('const trailingByte = new Uint8Array(1);')) {
+        readerCode = readerCode.replace('const { headerBytes } = header;', 'let headerBytes = header.headerBytes;');
+        readerCode = readerCode.replace(/        if \(source\.size !== expected\) \{\n            const trailingByte = new Uint8Array\(1\);[\s\S]*?\n        \}/, plyIntegrityGuardPatched);
+        writeFileSync(path, readerCode);
+        console.log(`[patch-splat-transform] corrected end_header offset handling in ${path.split(/[\\/]/).pop()}`);
     }
     if (path === indexPath) code = readerCode;
 }
